@@ -126,12 +126,6 @@ final class SpineTests: XCTestCase {
     func testExportSpineAndPreviewUseSameFrames() async throws {
         let (dir, json, atlas) = try SpineTestFixtures.make(); defer { try? FileManager.default.removeItem(at: dir) }
         let (descriptor, _) = try await SpinePoseProvider().inspect(skeleton: json, atlas: atlas)
-        let audio = dir.appendingPathComponent("audio.wav"), output = dir.appendingPathComponent("result.mp4")
-        let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8200)!
-        buffer.frameLength = 8200
-        for i in 0..<8200 { buffer.floatChannelData![0][i] = Float(sin(Double(i) * 2 * .pi * 440 / 8000) * 0.2) }
-        do { let file = try AVAudioFile(forWriting: audio, settings: format.settings); try file.write(from: buffer) }
         let project = dir.appendingPathComponent("audio.mvproject")
         var track = VisualTrack(); let id = track.register(url: json, projectURL: project, kind: .spine(descriptor))
         var blendPlayback = SpinePlayback(animationName: "move", sourceIn: 0.25)
@@ -142,6 +136,128 @@ final class SpineTests: XCTestCase {
         var upper = VisualClip(assetID: id, start: 0, end: 1.025, content: .spine(selectionPlayback), audioModulations: [:])
         upper.fixedValues[.scale] = 50; upper.fixedValues[.x] = 240
         track.layers[1].clips = [upper]
+        try await verifyExport(track: track, dir: dir)
+    }
+
+    func testPhysicsModelAnimationsAndExport() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MV_SPINE_PHYSICS_DIR"] else {
+            throw XCTSkip("Set MV_SPINE_PHYSICS_DIR to the folder containing testdata.json")
+        }
+        let source = URL(fileURLWithPath: path)
+        let json = source.appendingPathComponent("testdata.json")
+        let atlas = source.appendingPathComponent("testdata-fixed-creases.atlas")
+        let provider = SpinePoseProvider()
+        let (descriptor, _) = try await provider.inspect(skeleton: json, atlas: atlas)
+        XCTAssertEqual(descriptor.animations.count, 22)
+        XCTAssertEqual(descriptor.features.physicsCount, 4)
+        XCTAssertEqual(descriptor.features.slotCount, 1)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let project = dir.appendingPathComponent("audio.mvproject")
+        var track = VisualTrack()
+        let id = track.register(url: json, projectURL: project, kind: .spine(descriptor))
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: json)) as? [String: Any])
+        let animations = try XCTUnwrap(root["animations"] as? [String: [String: Any]])
+        let regions = ["mouth_smile": 415, "mouth_surprise": 471, "mouth_skeptical": 359]
+        var checked = 0
+        for a in descriptor.animations {
+            let playback = SpinePlayback(animationName: a.name, loop: false)
+            track.layers[0].clips = [VisualClip(assetID: id, start: 0, end: a.duration + 1, content: .spine(playback))]
+            let slots = animations[a.name]?["slots"] as? [String: [String: [[String: Any]]]]
+            let keys = slots?["mouth_expression"]?["attachment"] ?? []
+            let times = Set([0, a.duration / 2, a.duration] + keys.map { $0["time"] as? Double ?? 0 })
+            for t in times.sorted() {
+                let p = try packet(await provider.layers(track: track, projectURL: project, time: t, cancellation: nil))
+                XCTAssertFalse(p.vertices.isEmpty)
+                _ = try SpineMetalRenderer.thumbnail(p, maximumSize: 256)
+                for key in keys where (key["time"] as? Double ?? 0) == t {
+                    let expected = key["name"] as? String
+                    let visible = regions.filter { _, x in
+                        p.vertices.contains { v in
+                            let u = v.u * 1884, y = v.v * 1728
+                            return u > Float(x + 1) && u < Float(x + 53) && y > 726 && y < 836
+                        }
+                    }
+                    XCTAssertEqual(Set(visible.keys), Set([expected].compactMap { $0 }), "\(a.name) @ \(t)")
+                    checked += 1
+                }
+            }
+        }
+        XCTAssertEqual(checked, 37)
+        for i in 0..<3 {
+            let play = SpinePlayback(animationName: "hair_physics_demo", sourceIn: Double(i) * 0.25)
+            track.layers[i].clips = [VisualClip(assetID: id, start: 0, end: 1.025, content: .spine(play))]
+        }
+        let saved = try JSONEncoder().encode(track)
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("physicsCount"))
+        let restored = try JSONDecoder().decode(VisualTrack.self, from: saved)
+        XCTAssertEqual(track, restored)
+        func positions(_ time: Double) async throws -> [[Float]] {
+            let layers = try await provider.layers(track: restored, projectURL: project, time: time, cancellation: nil)
+            XCTAssertEqual(layers.count, 3)
+            return try layers.map { try packet([$0]).vertices.map(\.y) }
+        }
+        let first = try await positions(0.8)
+        _ = try await positions(0.01)
+        _ = try await positions(0.72)
+        let again = try await positions(0.8)
+        XCTAssertTrue(first == again)
+        XCTAssertTrue(first[0] != first[1])
+        try await verifyExport(track: restored, dir: dir)
+        var plain = root
+        plain["constraints"] = nil
+        let control = dir.appendingPathComponent("control.json")
+        try JSONSerialization.data(withJSONObject: plain).write(to: control)
+        let (staticDescriptor, _) = try await provider.inspect(skeleton: control, atlas: atlas)
+        let staticID = track.register(url: control, projectURL: project, kind: .spine(staticDescriptor))
+        let play = SpinePlayback(animationName: "hair_physics_demo")
+        track.layers[1].clips = []
+        track.layers[2].clips = []
+        track.layers[0].clips = [VisualClip(assetID: id, start: 0, end: 3600, content: .spine(play))]
+        func pose(_ t: Double) async throws -> SpineDrawPacket {
+            try packet(await provider.layers(track: track, projectURL: project, time: t, cancellation: nil))
+        }
+        let moving = try await pose(0.8)
+        track.layers[0].clips[0].assetID = staticID
+        let fixed = try await pose(0.8)
+        for region in [CGRect(x: 856, y: 2, width: 672, height: 683), CGRect(x: 2, y: 2, width: 719, height: 852),
+                       CGRect(x: 359, y: 839, width: 481, height: 887), CGRect(x: 1224, y: 1234, width: 492, height: 658)] {
+            func points(_ p: SpineDrawPacket) -> [Float] {
+                p.vertices.filter { region.insetBy(dx: 1, dy: 1).contains(CGPoint(x: Double($0.u)*1884, y: Double($0.v)*1728)) }.map(\.x)
+            }
+            let a = points(moving), b = points(fixed)
+            XCTAssertFalse(a.isEmpty)
+            XCTAssertTrue(a != b, "No physics in \(region)")
+        }
+        track.layers[0].clips[0].assetID = id
+        _ = try await pose(0)
+        let token = ExportCancellation()
+        let snapshot = track
+        let task = Task {
+            try await provider.layers(track: snapshot, projectURL: project, time: 3599, cancellation: token)
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        let cancelled = Date()
+        token.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        print("Spine cancellation ms \(Date().timeIntervalSince(cancelled)*1000)")
+        for t in [300.0, 3599.9, 300.0] {
+            let start = Date()
+            let p = try await pose(t)
+            XCTAssertFalse(p.vertices.isEmpty)
+            print("Spine seek \(t)s in \(Date().timeIntervalSince(start))s")
+        }
+    }
+
+    private func verifyExport(track: VisualTrack, dir: URL) async throws {
+        let audio = dir.appendingPathComponent("audio.wav"), output = dir.appendingPathComponent("result.mp4")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 8000, channels: 1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8200)!
+        buffer.frameLength = 8200
+        for i in 0..<8200 { buffer.floatChannelData![0][i] = Float(sin(Double(i) * 2 * .pi * 440 / 8000) * 0.2) }
+        do { let file = try AVAudioFile(forWriting: audio, settings: format.settings); try file.write(from: buffer) }
+        let project = dir.appendingPathComponent("audio.mvproject")
         let features = AudioFeatures(duration: 1.025, step: 0.1, frames: Array(repeating: Array(repeating: 0, count: 64), count: 12), transientEvents: [TransientBand(): []])
         var settings = SceneSettings(); settings.spectrum = false
         try await VideoExporter.export(visuals: track, projectURL: project, audioURL: audio, features: features, settings: settings, destination: output, cancellation: ExportCancellation(), progress: { _ in })
@@ -156,13 +272,17 @@ final class SpineTests: XCTestCase {
         targetDescriptor.usage = [.renderTarget, .shaderRead]; targetDescriptor.storageMode = .shared
         let target = try XCTUnwrap(renderer.device.makeTexture(descriptor: targetDescriptor))
         var count = 0
+        var cpu = [Double](), gpu = [Double]()
         while let sample = decoded.copyNextSampleBuffer() {
             XCTAssertEqual(sample.presentationTimeStamp.seconds, Double(count)/30, accuracy: 1e-6)
             if [0,15,30].contains(count) {
                 let time = Double(count)/30
+                let start = Date()
                 let layers = try await frames.layers(track: track, projectURL: project, time: time, allowMissingImages: false)
+                cpu.append(Date().timeIntervalSince(start))
                 let commands = try renderer.encode(visuals: layers, features: features, settings: settings, lyrics: LyricsTrack(), time: time, target: target, video: true)
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in commands.addCompletedHandler { _ in continuation.resume() }; commands.commit() }
+                gpu.append(commands.gpuEndTime - commands.gpuStartTime)
                 let pixels = try XCTUnwrap(CMSampleBufferGetImageBuffer(sample)); CVPixelBufferLockBaseAddress(pixels, .readOnly)
                 defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
                 for (x,y) in [(300,700),(700,300),(1500,300)] {
@@ -174,6 +294,7 @@ final class SpineTests: XCTestCase {
             }
             count += 1
         }
+        print("Spine preview 1080p CPU ms \(cpu.map { $0*1000 }), GPU ms \(gpu.map { $0*1000 })")
         XCTAssertEqual(count, 31); XCTAssertEqual(reader.status, .completed)
         let cancellation = ExportCancellation(); cancellation.cancel()
         let previous = try Data(contentsOf: output)

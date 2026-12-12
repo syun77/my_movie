@@ -43,7 +43,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
         let key: PreviewKey
     }
     private var previewFrameTask: Task<Void, Never>?
-    private var previewRevision = 0
+    private var frameCancellation: ExportCancellation?
+    private var previewRevision = 0 {
+        didSet { frameCancellation?.cancel() }
+    }
     private var transientPreparation: Task<Void, Never>?
     private var transientRevision = UUID()
     private var visualTrack = VisualTrack()
@@ -576,8 +579,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
             defer { self.previewFrameTask = nil }
             while let request = self.pendingFrame {
                 self.pendingFrame = nil
+                let token = ExportCancellation()
+                self.frameCancellation = token
+                defer { self.frameCancellation = nil }
                 do {
-                    let layers = try await self.previewFrames.layers(track: request.track, projectURL: request.projectURL, time: request.time, allowMissingImages: true)
+                    let layers = try await self.previewFrames.layers(track: request.track, projectURL: request.projectURL,
+                                                                     time: request.time, allowMissingImages: true, cancellation: token)
                     guard !Task.isCancelled, request.revision == self.previewRevision else { continue }
                     let lag = abs(self.preview.time - request.time)
                     if self.player?.isPlaying == true, lag > 0.25 {
@@ -591,8 +598,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, N
                     self.preview.renderedTime = request.time
                     self.preview.frameFailure = false; self.preview.frameStatus = nil
                     self.preview.invalidateFrame()
-                } catch is CancellationError { return }
-                catch {
+                } catch is CancellationError {
+                    if Task.isCancelled { return }
+                    continue
+                } catch {
                     guard request.revision == self.previewRevision else { continue }
                     self.stopPlayback(); self.preview.visuals = []
                     self.preview.frameFailure = true; self.preview.frameStatus = "素材を確認してください。素材管理から置き換えられます。"

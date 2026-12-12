@@ -140,7 +140,7 @@
 
 - DragValueField.contextMenuProviderは数値欄固有の右クリックメニューに使用する。動画速度はx0.25/x0.5/x1.0/x2.0/x4.0/x8.0/x16.0を選択可能。数値編集中のメニューもStudioWindowの既存転送を共有する。
 
-- Spineの初期実装は `docs/SPINE_PHASE1.md`、後段の設計は `docs/SPINE_TIMELINE.md`。公式spine-cpp 4.3（405f43295b5832e86d9df3a80beb6bc9df772312）をThirdPartyへ同梱し、C境界・SpinePoseProvider・SpineMetalRendererで接続する。default skin・速度1倍・物理OFF・normal blend。atlasのPMA/90度回転/trim、weighted mesh/凸形・凹形clip、移動/回転を扱い、可変段・保存version21・履歴・MP4を共有する。
+- Spineの初期実装は `docs/SPINE_PHASE1.md`、後段の設計は `docs/SPINE_TIMELINE.md`。公式spine-cpp 4.3（405f43295b5832e86d9df3a80beb6bc9df772312）をThirdPartyへ同梱し、C境界・SpinePoseProvider・SpineMetalRendererで接続する。default skin・速度1倍・回転物理・normal blend。atlasのPMA/90度回転/trim、weighted mesh/凸形・凹形clip、移動/回転を扱い、可変段・保存version21・履歴・MP4を共有する。
 - Spineの提供サンプルは4.3.26、目のmesh/マスクがweighted、首が凹形。任意サンプルの受入テストは `MV_SPINE_SAMPLE_DIR` へフォルダを指定し、SpineTestsを実行する。原本はリポジトリへコピーせず参照する。Metal/MP4/AppKit試験はmacOSサービスへアクセスできる環境で行う。
 - Spineの描画面は既存positionedImageへ渡すtextureの方向に揃える。CGImageサムネイルと実合成の両方を確認する。SpineのsourceInは終端保持でも尺へ丸めない。出力providerは使用素材を予算内で事前固定し、LRUで途中再読込しない。外部変更は素材管理の再読込で反映する。ランタイムライセンスはbuild-app.shでResources/Licensesへ同梱する。
 
@@ -273,3 +273,11 @@
 - 再生操作列はシークバー、再生・停止ボタン、現在時間/トータル時間の順に配置する。
 
 - クリップの項目選択メニューで基本パラメータを選ぶと、表示更新とレイアウト確定後にその編集欄へスクロールする。ノブやタイムラインからの選択とは分け、操作中の意図しないスクロールを避ける。
+
+- Spine 4.3 JSONの回転physicsとslots.attachmentはSpineValidationで検証する。仕様はdocs/SPINE_PHYSICS_ATTACHMENTS.md。物理はクリップ別に素材0秒から固定刻みで進め、逆シークで再計算する。物理付き素材のsourceEndは最大3600秒。原本テストは MV_SPINE_PHYSICS_DIR="$PWD/Tests" swift test --disable-sandbox --filter testPhysicsModelAnimationsAndExport で実行する。JSONとatlasのベース名が異なる場合はVisualEditorでatlasを手動選択できる。
+
+- 同梱spine-cpp 4.3のPhysicsConstraint::copyはposeだけを複製し、速度・残り時間などの積分状態を引き継がない。物理シークの復元にそのまま使えない。Skeleton::setupPoseはスロットと制約の設定も初期化する。
+
+- macOSアプリアイコンはassets/mv-studio-icon-sharp.pngを原本とし、build-app.shが標準サイズのICNSを生成して署名前にResourcesへ格納する。Info.plistのCFBundleIconFileで登録する。
+
+- 再ビルドしたdistのアイコンが古い場合はアプリバンドル自体の更新日時をtouchで更新し、ユーザーセッションのLaunch Servicesにlsregister -fで再登録する。NSWorkspace.icon(forFile:)でmacOSが取得するアイコンを検証できる。

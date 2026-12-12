@@ -807,7 +807,19 @@ final class VisualEditor: NSViewController, NSTextFieldDelegate {
                 onAssetsReload?(); refreshAssets()
                 if let placement, let clip = value.clip(selection) { selectedLayerID = placement.layerID; onSeek?(clip.start) }
             } catch is CancellationError { }
-            catch { if generation == token { report(error) } }
+            catch {
+                guard generation == token else { return }
+                if let id = replacingAsset, let asset = track.asset(id), asset.kind.spineDescriptor != nil,
+                   asset.reference.resolve(projectURL: projectURL).standardizedFileURL == url.standardizedFileURL {
+                    assetRefreshRevision += 1
+                    thumbnails[id] = nil
+                    missing.insert(id)
+                    timeline?.missingAssets = missing
+                    manager?.reload()
+                    onAssetsReload?()
+                }
+                report(error)
+            }
         }
     }
     func refreshAssets() {
@@ -823,14 +835,17 @@ final class VisualEditor: NSViewController, NSTextFieldDelegate {
                 let inspected = try? await store.inspect(asset.reference.resolve(projectURL: projectURL), maximumSize: 160, atlasURL: asset.kind.spineDescriptor?.atlasReference.resolve(projectURL: projectURL))
                 let compatible = inspected.map { info in
                     info.kind.sameType(as: asset.kind)
-                        && self.track.uses(asset.id).allSatisfy { clip in
-                            guard info.kind.accepts(clip.content) else { return false }
-                            guard clip.content.sourceIn != nil, let length = info.kind.videoDuration else { return true }
-                            return clip.sourceEnd <= length + 1e-9
-                        }
+                        && self.track.uses(asset.id).allSatisfy(info.kind.acceptsPlacement)
                 } ?? false
                 let image = compatible ? inspected?.thumbnail : nil
                 guard generation == token, revision == assetRefreshRevision, track.asset(asset.id)?.reference == asset.reference else { continue }
+                if let features = inspected?.kind.spineDescriptor?.features,
+                   let index = track.assets.firstIndex(where: { $0.id == asset.id }),
+                   var descriptor = track.assets[index].kind.spineDescriptor {
+                    descriptor.features = features
+                    track.assets[index].kind = .spine(descriptor)
+                    timeline?.visuals = track
+                }
                 if let image { thumbnails[asset.id] = NSImage(cgImage: image, size: .zero); missing.remove(asset.id) }
                 else { thumbnails[asset.id] = nil; missing.insert(asset.id) }
             }

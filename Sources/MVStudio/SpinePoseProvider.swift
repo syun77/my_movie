@@ -3,20 +3,34 @@ import CryptoKit
 import ImageIO
 import SpineBridge
 
+private final class SpineInstance {
+    let handle: OpaquePointer
+    let playback: SpinePlayback
+    var nextStep = 0
+
+    init(asset: OpaquePointer, playback: SpinePlayback) throws {
+        guard let instance = mv_spine_instance_create(asset) else { throw StudioError.message("Spineの再生状態を作成できません。") }
+        handle = instance
+        self.playback = playback
+    }
+    deinit { mv_spine_instance_destroy(handle) }
+}
+
 /// Handles and their borrowed arrays stay on SpinePoseProvider's serial executor.
 private final class SpineSession {
     let handle: OpaquePointer
     let descriptor: SpineAssetDescriptor
     let pages: SpinePages
-    let cost: Int
-    deinit { mv_spine_destroy(handle) }
+    private let baseCost: Int
+    var cost: Int { baseCost + instances.count * descriptor.features.instanceCost }
+    deinit { instances.removeAll(); shared = nil; mv_spine_destroy(handle) }
 
     init(skeletonURL: URL, atlasURL: URL, cancellation: ExportCancellation? = nil) throws {
         let json = try Self.read(skeletonURL, limit: 32 * 1024 * 1024, cancellation: cancellation)
         let atlas = try Self.read(atlasURL, limit: 4 * 1024 * 1024, cancellation: cancellation)
         guard let jsonString = String(data: json, encoding: .utf8), let atlasString = String(data: atlas, encoding: .utf8),
               !jsonString.contains("\0"), !atlasString.contains("\0") else { throw StudioError.message("Spineの文字コードが不正です。") }
-        let version = try Self.validateJSON(json)
+        let (version, features) = try SpineValidation.inspect(json)
         var error = [CChar](repeating: 0, count: 1024)
         guard let handle = mv_spine_create(jsonString, atlasString, &error, Int32(error.count)) else { throw StudioError.message(String(cString: error)) }
         self.handle = handle
@@ -42,19 +56,44 @@ private final class SpineSession {
             }
             var b = [Float](repeating: 0, count: 4); mv_spine_bounds(handle, &b)
             descriptor = SpineAssetDescriptor(atlasReference: AssetReference(url: atlasURL, projectURL: URL(fileURLWithPath: "/")), exportVersion: version,
-                referenceBounds: SpineBounds(x: Double(b[0]), y: Double(b[1]), width: Double(b[2]), height: Double(b[3])), animations: animations)
+                referenceBounds: SpineBounds(x: Double(b[0]), y: Double(b[1]), width: Double(b[2]), height: Double(b[3])), animations: animations, features: features)
             guard descriptor.isValid else { throw StudioError.message("Spineの基準矩形・アニメーションが不正です。") }
-            cost = total
+            animationIndices = Dictionary(uniqueKeysWithValues: animations.enumerated().map { ($1.name, Int32($0)) })
+            baseCost = total + 2 * features.instanceCost
             pages = SpinePages(revision: digest.finalize().map { String(format: "%02x", $0) }.joined(), pages: loaded)
         } catch { mv_spine_destroy(handle); throw error }
     }
 
-    func packet(playback: SpinePlayback, time: Double, bounds: CGRect, localTime: Double = 0) throws -> SpineDrawPacket {
+    private var instances: [UUID: SpineInstance] = [:]
+    private var shared: SpineInstance?
+    private let animationIndices: [String: Int32]
+
+    func retainActive(_ ids: Set<UUID>) {
+        instances = instances.filter { ids.contains($0.key) }
+    }
+
+    func packet(playback: SpinePlayback, time: Double, bounds: CGRect, localTime: Double = 0,
+                clipID: UUID? = nil, cancellation: ExportCancellation? = nil) throws -> SpineDrawPacket {
         guard playback.isValid, time.isFinite, time >= 0 else { throw StudioError.message("Spineの再生時刻が不正です。") }
-        var error = [CChar](repeating: 0, count: 1024)
-        guard playback.names.isSubset(of: Set(descriptor.animations.map(\.name))) else { throw StudioError.message("Spineのアニメーション名を確認してください。") }
-        let request = playback.resolved(at: localTime)
-        guard mv_spine_evaluate(handle, request.animation, request.secondAnimation ?? "", request.weight, time, playback.loop ? 1 : 0, &error, Int32(error.count)) == 1 else { throw StudioError.message(String(cString: error)) }
+        try descriptor.features.validate(end: time)
+        guard playback.names.allSatisfy({ animationIndices[$0] != nil }) else {
+            throw StudioError.message("Spineのアニメーション名を確認してください。")
+        }
+        let physics = descriptor.features.physicsCount > 0
+        let instance: SpineInstance
+        if !physics {
+            if let shared { instance = shared }
+            else {
+                instance = try SpineInstance(asset: handle, playback: playback)
+                shared = instance
+            }
+        } else if let clipID, let current = instances[clipID], current.playback == playback {
+            instance = current
+        } else {
+            instance = try SpineInstance(asset: handle, playback: playback)
+        }
+        if let clipID { instances[clipID] = nil }
+        try evaluate(instance, playback: playback, time: time, localTime: localTime, cancellation: cancellation)
         var n: Int32 = 0
         let vp = mv_spine_vertices(handle, &n); let vertices = Array(UnsafeBufferPointer(start: vp, count: Int(n)))
         let ip = mv_spine_indices(handle, &n); let indices = Array(UnsafeBufferPointer(start: ip, count: Int(n)))
@@ -62,7 +101,45 @@ private final class SpineSession {
         let packet = SpineDrawPacket(vertices: vertices, indices: indices, commands: commands, pages: pages, referenceBounds: bounds)
         guard packet.bounds.width <= 16384, packet.bounds.height <= 16384,
               packet.bounds.width * packet.bounds.height * 8 <= 256 * 1024 * 1024 else { throw StudioError.message("Spineの描画領域が上限を超えています。") }
+        if physics, let clipID { instances[clipID] = instance }
         return packet
+    }
+
+    private func evaluate(_ instance: SpineInstance, playback: SpinePlayback, time: Double,
+                          localTime: Double, cancellation: ExportCancellation?) throws {
+        func sample(_ t: Double, local: Double) -> MVSpineSample {
+            let request = playback.resolved(at: local)
+            return MVSpineSample(first: animationIndices[request.animation] ?? -1,
+                                 second: request.secondAnimation.flatMap { animationIndices[$0] } ?? -1,
+                                 weight: request.weight, time: t)
+        }
+        var error = [CChar](repeating: 0, count: 1024)
+        func run(_ batch: [MVSpineSample], display: UnsafePointer<MVSpineSample>?) throws {
+            try Task.checkCancellation()
+            try cancellation?.check()
+            guard mv_spine_evaluate(handle, instance.handle, batch, Int32(batch.count), display,
+                                    playback.loop ? 1 : 0, &error, Int32(error.count)) == 1 else {
+                throw StudioError.message(String(cString: error))
+            }
+        }
+        if descriptor.features.physicsCount > 0 {
+            let hz = Double(descriptor.features.hz)
+            let target = Int((time * hz + 1e-9).rounded(.down))
+            if instance.nextStep > target + 1 { instance.nextStep = 0 }
+            var batch: [MVSpineSample] = []
+            batch.reserveCapacity(32)
+            while instance.nextStep <= target {
+                batch.removeAll(keepingCapacity: true)
+                for step in instance.nextStep...min(target, instance.nextStep + 31) {
+                    let t = Double(step) / hz
+                    batch.append(sample(t, local: t - playback.sourceIn))
+                }
+                try run(batch, display: nil)
+                instance.nextStep += batch.count
+            }
+        }
+        var display = sample(time, local: localTime)
+        try run([], display: &display)
     }
 
     private static func read(_ url: URL, limit: Int, cancellation: ExportCancellation?) throws -> Data {
@@ -93,116 +170,30 @@ private final class SpineSession {
         var rgba = Data(count: width * height * 4)
         try rgba.withUnsafeMutableBytes { out in
             let dst = out.bindMemory(to: UInt8.self)
+            let red = first ? 1 : 0
+            let alphaIndex = first ? 0 : 3
+            func index(_ i: Int) -> Int { little && stride == 4 ? 3 - i : i }
+            let channels = [index(red), index(red + 1), index(red + 2)]
             for y in 0..<height {
                 if y % 64 == 0 { try Task.checkCancellation(); try cancellation?.check() }
                 for x in 0..<width {
-                let p = pointer + y * image.bytesPerRow + x * stride
-                var c = (0..<stride).map { p[$0] }
-                if little && stride == 4 { c.reverse() }
-                let a: UInt8 = hasAlpha ? c[first ? 0 : 3] : 255
-                let offset = first ? 1 : 0, i = (y * width + x) * 4
-                for channel in 0..<3 {
-                    let value = c[offset + channel]
-                    dst[i + channel] = premultiplied && a > 0 ? UInt8(min(255, Int(value) * 255 / Int(a))) : value
+                    let src = pointer + y * image.bytesPerRow + x * stride
+                    let a: UInt8 = hasAlpha ? src[index(alphaIndex)] : 255
+                    let i = (y * width + x) * 4
+                    for channel in 0..<3 {
+                        let value = src[channels[channel]]
+                        dst[i + channel] = premultiplied && a > 0 ? UInt8(min(255, Int(value) * 255 / Int(a))) : value
+                    }
+                    dst[i + 3] = a
                 }
-                dst[i + 3] = a
-            } }
+            }
         }
         return SpinePage(bytes: rgba, width: width, height: height, pma: info[2] != 0, minFilter: info[3], magFilter: info[4], uWrap: info[5], vWrap: info[6])
     }
-
-    private static func validateJSON(_ data: Data) throws -> String {
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let header = root["skeleton"] as? [String: Any], let version = header["spine"] as? String, version.hasPrefix("4.3."),
-              let bones = root["bones"] as? [[String: Any]], !bones.isEmpty, bones.count <= 4096,
-              let slots = root["slots"] as? [[String: Any]], slots.count <= 4096,
-              let skins = root["skins"] as? [[String: Any]], skins.count == 1, skins[0]["name"] as? String == "default",
-              let animations = root["animations"] as? [String: Any], !animations.isEmpty else { throw StudioError.message("初期Spine対応は4.3 JSON・default skinのみです。") }
-        for key in ["ik", "transform", "path", "physics", "sliders", "constraints"] where root[key] != nil { throw StudioError.message("Spineの制約は初期対応の対象外です: " + key) }
-        for slot in slots where (slot["blend"] as? String ?? "normal") != "normal" || slot["dark"] != nil { throw StudioError.message("Spineの特殊ブレンド・tint blackは初期対応の対象外です。") }
-        for (_, raw) in animations {
-            guard let animation = raw as? [String: Any], Set(animation.keys).isSubset(of: ["bones"]) else { throw StudioError.message("Spineはボーンの移動・回転アニメーションに対応しています。") }
-            for (_, rawBone) in animation["bones"] as? [String: Any] ?? [:] {
-                guard let timelines = rawBone as? [String: Any], Set(timelines.keys).isSubset(of: ["rotate", "translate", "translatex", "translatey"]) else { throw StudioError.message("Spineの移動・回転以外のキーは初期対応の対象外です。") }
-            }
-        }
-        try validateGeometry(bones: bones, slots: slots, skins: skins, animations: animations)
-        return version
-    }
-    private static func validateGeometry(bones: [[String: Any]], slots: [[String: Any]], skins: [[String: Any]], animations: [String: Any]) throws {
-        func reject() throws -> Never { throw StudioError.message("Spineのボーン・頂点・参照・キーが不正です。") }
-        var boneNames = Set<String>()
-        for bone in bones {
-            guard let name = bone["name"] as? String, !name.isEmpty, boneNames.insert(name).inserted else { try reject() }
-            if let parent = bone["parent"] as? String, parent == name || !boneNames.contains(parent) { try reject() }
-        }
-        var slotNames = Set<String>()
-        for slot in slots {
-            guard let name = slot["name"] as? String, slotNames.insert(name).inserted,
-                  let bone = slot["bone"] as? String, boneNames.contains(bone) else { try reject() }
-        }
-        guard let attachments = skins[0]["attachments"] as? [String: [String: [String: Any]]] else { try reject() }
-        var total = 0
-        for (slot, values) in attachments {
-            guard slotNames.contains(slot) else { try reject() }
-            for (_, value) in values {
-                let type = value["type"] as? String ?? "region"
-                guard ["region", "mesh", "clipping"].contains(type), value["sequence"] == nil else { throw StudioError.message("Spine attachmentの形式は初期対応の対象外です。") }
-                if type == "region" {
-                    guard let w = value["width"] as? Double, let h = value["height"] as? Double, w > 0, h > 0 else { try reject() }
-                    continue
-                }
-                guard let vertices = value["vertices"] as? [Double], vertices.allSatisfy(\.isFinite) else { try reject() }
-                let count: Int
-                if type == "mesh" {
-                    guard let uvs = value["uvs"] as? [Double], uvs.count % 2 == 0, uvs.allSatisfy(\.isFinite),
-                          let triangles = value["triangles"] as? [Int], triangles.count % 3 == 0,
-                          triangles.allSatisfy({ $0 >= 0 && $0 < uvs.count / 2 }) else { try reject() }
-                    count = uvs.count / 2
-                } else {
-                    guard let n = value["vertexCount"] as? Int, n >= 3 else { try reject() }; count = n
-                    if let end = value["end"] as? String, !slotNames.contains(end) { try reject() }
-                }
-                total += count
-                guard count > 0, count <= 65535, total <= 1000000 else { try reject() }
-                if vertices.count != count * 2 {
-                    var i = 0
-                    for _ in 0..<count {
-                        guard i < vertices.count, vertices[i] >= 1, vertices[i] <= Double(bones.count), vertices[i].rounded() == vertices[i] else { try reject() }
-                        let influences = Int(vertices[i]); i += 1; var weight = 0.0
-                        for _ in 0..<influences {
-                            guard i + 4 <= vertices.count, vertices[i] >= 0, vertices[i] < Double(bones.count), vertices[i].rounded() == vertices[i], vertices[i+3] >= 0 else { try reject() }
-                            weight += vertices[i+3]; i += 4
-                        }
-                        guard abs(weight-1) < 0.001 else { try reject() }
-                    }
-                    guard i == vertices.count else { try reject() }
-                }
-            }
-        }
-        var keyCount = 0
-        for (_, value) in animations {
-            let timelines = (value as? [String: Any])?["bones"] as? [String: [String: Any]] ?? [:]
-            for (bone, channels) in timelines {
-                guard boneNames.contains(bone) else { try reject() }
-                for (_, channel) in channels {
-                    guard let keys = channel as? [[String: Any]], !keys.isEmpty else { try reject() }
-                    var previous = -1.0
-                    for key in keys {
-                        let time = key["time"] as? Double ?? 0
-                        guard time.isFinite, time >= 0, time > previous else { try reject() }
-                        previous = time
-                    }
-                    keyCount += keys.count
-                    guard keyCount <= 1000000 else { try reject() }
-                }
-            }
-        }
-    }
-
 }
 
 actor SpinePoseProvider {
+    private static let budget = 256 * 1024 * 1024
     private var sessions: [String: SpineSession] = [:]
     private var order: [String] = []
     private var pinned = false
@@ -212,7 +203,7 @@ actor SpinePoseProvider {
         let key = skeleton.standardizedFileURL.path + "\n" + atlas.standardizedFileURL.path
         if let value = sessions[key] { order.removeAll { $0 == key }; order.append(key); return value }
         let value = try SpineSession(skeletonURL: skeleton, atlasURL: atlas, cancellation: cancellation)
-        while sessions.values.reduce(value.cost, { $0 + $1.cost }) > 256 * 1024 * 1024 || sessions.count >= 16 {
+        while sessions.values.reduce(value.cost, { $0 + $1.cost }) > Self.budget || sessions.count >= 16 {
             guard !pinned, let old = order.first else { throw StudioError.message("Spine素材キャッシュの上限を超えています。") }
             order.removeFirst(); sessions[old] = nil
         }
@@ -233,7 +224,8 @@ actor SpinePoseProvider {
             let value = try session(skeleton: asset.reference.resolve(projectURL: projectURL), atlas: descriptor.atlasReference.resolve(projectURL: projectURL), cancellation: cancellation)
             for clip in track.visibleClips where clip.assetID == id {
                 guard case let .spine(playback) = clip.content else { throw StudioError.message("Spineの配置が不正です。") }
-                _ = try value.packet(playback: playback, time: playback.sourceIn, bounds: descriptor.referenceBounds.rect)
+                try value.descriptor.features.validate(end: clip.sourceEnd)
+                _ = try value.packet(playback: playback, time: playback.sourceIn, bounds: descriptor.referenceBounds.rect, cancellation: cancellation)
             }
         }
     }
@@ -246,11 +238,20 @@ actor SpinePoseProvider {
             })
             sessions = sessions.filter { visible.contains($0.key) }; order.removeAll { !visible.contains($0) }
         }
-        return try track.active(at: time).compactMap { clip in
+        let active = track.active(at: time)
+        let ids = Set(active.map(\.id))
+        for value in sessions.values { value.retainActive(ids) }
+        return try active.compactMap { clip in
             try Task.checkCancellation(); try cancellation?.check()
             guard case let .spine(playback) = clip.content, let asset = track.asset(clip.assetID), case let .spine(descriptor) = asset.kind else { return nil }
             let value = try session(skeleton: asset.reference.resolve(projectURL: projectURL), atlas: descriptor.atlasReference.resolve(projectURL: projectURL), cancellation: cancellation)
-            let packet = try value.packet(playback: playback, time: clip.sourceTime(at: time), bounds: descriptor.referenceBounds.rect, localTime: time - clip.start)
+            try value.descriptor.features.validate(end: clip.sourceEnd)
+            let packet = try value.packet(playback: playback, time: clip.sourceTime(at: time), bounds: descriptor.referenceBounds.rect,
+                                          localTime: time - clip.start, clipID: clip.id, cancellation: cancellation)
+            guard sessions.values.reduce(0, { $0 + $1.cost }) <= Self.budget else {
+                value.retainActive([])
+                throw StudioError.message("Spine素材キャッシュの上限を超えています。")
+            }
             return VisualRenderLayer(clip: clip, spine: packet)
         }
     }

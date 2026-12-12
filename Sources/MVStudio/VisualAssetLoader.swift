@@ -32,11 +32,9 @@ actor VisualAssetLoader {
             }
             try Task.checkCancellation(); try cancellation?.check()
             guard info.kind.sameType(as: asset.kind),
-                  track.visibleClips.filter({ $0.assetID == id }).allSatisfy({ clip in
-                      guard info.kind.accepts(clip.content) else { return false }
-                      guard clip.content.sourceIn != nil, let length = info.kind.videoDuration else { return true }
-                      return clip.sourceEnd <= length + 1e-9
-                  }) else { throw StudioError.message("動画の参照区間を確認してください。") }
+                  track.visibleClips.filter({ $0.assetID == id }).allSatisfy(info.kind.acceptsPlacement) else {
+                throw StudioError.message("素材の参照区間と再生設定を確認してください（\(asset.name)）。")
+            }
         }
     }
 

@@ -65,43 +65,76 @@ extern "C" int32_t mv_spine_animation_count(MVSpine *v) { return int32_t(v->data
 extern "C" const char *mv_spine_animation_name(MVSpine *v, int32_t i) { return v->data->getAnimations()[i]->getName().buffer(); }
 extern "C" double mv_spine_animation_duration(MVSpine *v, int32_t i) { return v->data->getAnimations()[i]->getDuration(); }
 extern "C" void mv_spine_bounds(MVSpine *v, float *b) { std::memcpy(b, v->bounds, sizeof(v->bounds)); }
-extern "C" int32_t mv_spine_evaluate(MVSpine *v, const char *name, const char *secondName, double weight, double time, int32_t loop, char *error, int32_t capacity) {
+struct MVSpineInstance {
+    spine::Skeleton output;
+    explicit MVSpineInstance(spine::SkeletonData &data) : output(data) { output.setSkin("default"); }
+};
+
+extern "C" MVSpineInstance *mv_spine_instance_create(MVSpine *asset) {
+    std::lock_guard<std::mutex> lock(runtimeMutex);
+    try { return new MVSpineInstance(*asset->data); }
+    catch (...) { return nullptr; }
+}
+extern "C" void mv_spine_instance_destroy(MVSpineInstance *instance) {
+    std::lock_guard<std::mutex> lock(runtimeMutex);
+    delete instance;
+}
+
+static void samplePose(MVSpine &asset, spine::Skeleton &output, const MVSpineSample &sample,
+                       bool loop, spine::Physics physics) {
+    if (!std::isfinite(sample.time) || sample.time < 0 || sample.time > 1e12 ||
+        !std::isfinite(sample.weight) || sample.weight < 0 || sample.weight > 1)
+        throw std::runtime_error("Invalid Spine sample");
+    auto apply = [&](spine::Skeleton &target, int32_t index) {
+        auto &animations = asset.data->getAnimations();
+        if (index < 0 || size_t(index) >= animations.size()) throw std::runtime_error("Animation not found");
+        auto animation = animations[index];
+        double duration = animation->getDuration();
+        double t = duration > 0 ? (loop ? std::fmod(sample.time, duration) : std::min(sample.time, duration)) : 0;
+        target.setupPose();
+        animation->apply(target, -1, float(t), false, nullptr, 1, spine::MixFrom_Setup, false, false, false);
+    };
+    // The output holds the dominant slot pose. The other pose only contributes local bone transforms.
+    bool useB = sample.second >= 0 && sample.weight >= 0.5;
+    apply(output, useB ? sample.second : sample.first);
+    if (sample.second >= 0 && sample.weight > 0 && sample.weight < 1) {
+        auto &other = *asset.skeleton;
+        apply(other, useB ? sample.first : sample.second);
+        auto &bones = output.getBones();
+        for (size_t i = 0; i < bones.size(); ++i) {
+            auto &pose = bones[i]->getPose();
+            auto &alternate = other.getBones()[i]->getPose();
+            auto &a = useB ? alternate : pose;
+            auto &b = useB ? pose : alternate;
+            double delta = std::fmod(double(b.getRotation()) - a.getRotation(), 360.0);
+            if (delta <= -180) delta += 360;
+            if (delta > 180) delta -= 360;
+            pose.setPosition(float(a.getX() + (b.getX()-a.getX())*sample.weight),
+                             float(a.getY() + (b.getY()-a.getY())*sample.weight));
+            pose.setRotation(float(a.getRotation() + delta*sample.weight));
+        }
+    }
+    if (physics == spine::Physics_Update || physics == spine::Physics_Reset) output.setTime(float(sample.time));
+    output.updateWorldTransform(physics);
+    for (size_t i = 0; i < output.getBones().size(); ++i) {
+        auto &p = output.getBones()[i]->getAppliedPose();
+        if (!std::isfinite(p.getWorldX()) || !std::isfinite(p.getWorldY()) || !std::isfinite(p.getA()) ||
+            !std::isfinite(p.getB()) || !std::isfinite(p.getC()) || !std::isfinite(p.getD()))
+            throw std::runtime_error("Invalid Spine bone transform");
+    }
+}
+
+extern "C" int32_t mv_spine_evaluate(MVSpine *v, MVSpineInstance *instance, const MVSpineSample *steps,
+                                     int32_t count, const MVSpineSample *display, int32_t loop, char *error, int32_t capacity) {
     std::lock_guard<std::mutex> lock(runtimeMutex);
     try {
-        if (!std::isfinite(time) || time < 0 || time > 1e12) throw std::runtime_error("Invalid Spine time");
-        auto apply = [&](const char *animationName) {
-            auto animation = v->data->findAnimation(animationName);
-            if (!animation) throw std::runtime_error("Animation not found");
-            double duration = animation->getDuration();
-            double poseTime = duration > 0 ? (loop ? std::fmod(time,duration) : std::min(time,duration)) : 0;
-            v->skeleton->setupPose();
-            animation->apply(*v->skeleton, -1, float(poseTime), false, nullptr, 1, spine::MixFrom_Setup, false, false, false);
-        };
-        if (!std::isfinite(weight) || weight < 0 || weight > 1) throw std::runtime_error("Invalid blend weight");
-        bool blend = secondName && secondName[0];
-        apply(blend && weight == 1 ? secondName : name);
-        if (blend && weight > 0 && weight < 1) {
-            struct Local { float x, y, rotation; };
-            std::vector<Local> first;
-            auto &bones = v->skeleton->getBones();
-            first.reserve(bones.size());
-            for (unsigned i=0;i<bones.size();i++) {
-                auto &pose = bones[i]->getPose();
-                first.push_back({pose.getX(), pose.getY(), pose.getRotation()});
-            }
-            apply(secondName);
-            for (unsigned i=0;i<bones.size();i++) {
-                auto &pose = bones[i]->getPose(); auto a = first[i];
-                double delta = std::fmod(double(pose.getRotation()) - a.rotation, 360.0);
-                if (delta <= -180) delta += 360;
-                if (delta > 180) delta -= 360;
-                pose.setPosition(float(a.x + (pose.getX()-a.x)*weight), float(a.y + (pose.getY()-a.y)*weight));
-                pose.setRotation(float(a.rotation + delta*weight));
-            }
-        }
-        v->skeleton->updateWorldTransform(spine::Physics_None);
+        auto &output = instance->output;
+        for (int32_t i = 0; i < count; ++i)
+            samplePose(*v, output, steps[i], loop, steps[i].time == 0 ? spine::Physics_Reset : spine::Physics_Update);
+        if (!display) return 1;
+        samplePose(*v, output, *display, loop, v->data->getConstraints().size() ? spine::Physics_Pose : spine::Physics_None);
         v->vertices.clear(); v->indices.clear(); v->commands.clear();
-        for (auto c = v->renderer.render(*v->skeleton); c; c = c->next) {
+        for (auto c = v->renderer.render(output); c; c = c->next) {
             if (c->blendMode != spine::BlendMode_Normal) throw std::runtime_error("Only normal blend is supported");
             if (c->numVertices < 0 || c->numIndices < 0 || v->vertices.size()+c->numVertices > 1000000 || v->indices.size()+c->numIndices > 6000000)
                 throw std::runtime_error("Spine geometry budget exceeded");

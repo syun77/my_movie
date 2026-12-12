@@ -1,3 +1,54 @@
+# アプリアイコン表示の更新（完了）
+
+- 2026-12-12 22:34 JST。アプリ内のICNSと署名は有効。バンドル直下の更新日時が旧日付のままだったためtouchし、ユーザーセッションでLaunch Servicesにdist/MV Studio.appを再登録した。
+- 登録先とCFBundleIconFileを確認。NSWorkspaceで解決したアイコンを /tmp/mv-studio-registered-icon.png に書き出し、尖った波形と明るい再生マークを目視確認。Finder・Dock画面での目視は未実施。
+- AGENTS.mdとPROGRESS.mdのみ変更。アプリコード変更なし、再ビルド不要。実行中の処理なし。
+
+# アプリアイコンの組み込み（完了）
+
+- 2026-12-12 22:32 JST。尖った波形と明るい再生マークのアイコンをMV Studio.appに組み込んだ。
+- scripts/build-app.shでPNGからICNSを生成し、署名前にリソースとInfo.plistを設定。AGENTS.mdに原本と組み込み方法を記録。
+- 制限環境でdsymutilが失敗したため、許可環境で再実行し成功。ログは /tmp/mv-studio-icon-build.log。dist/MV Studio.appのplist、ICNS展開と1024×1024・アルファ、署名を確認。bash構文とgit diff --checkも成功。
+- 実行中の処理なし。Dock・Finder上での目視は未実施。
+
+# アプリアイコンの形状調整（完了）
+
+- 2026-12-12 22:30 JST。波形を直線的に尖らせ、大きな淡いミント色の再生マークを中央に配置。
+- assets/mv-studio-icon-sharp.pngを保存。目視とsipsで図柄、1024×1024 px、アルファチャンネルを確認。
+- 画像の作成完了。アプリへの組み込みは未実施。実行中の処理なし。
+
+# アプリアイコンのフラット化（完了）
+
+- 2026-12-12 22:28 JST。音声波形と再生マークを残し、紺とターコイズのフラットな配色に変更。
+- assets/mv-studio-icon-flat.pngを保存。目視とsipsで図柄・1024×1024 px・アルファチャンネルを確認。PROGRESS.mdを更新。
+- 画像の作成完了。アプリへの組み込みは未実施。実行中の処理なし。
+
+# アプリアイコン画像の作成（完了）
+
+- 2026-12-12 22:26 JST。MV Studio用に音声波形と再生マークを組み合わせたアイコン画像を作成。
+- assets/mv-studio-icon.pngの図柄を確認し、1024×1024 px・アルファチャンネル付きPNGであることを検証。PROGRESS.mdを更新。
+- 画像の作成まで完了。アプリへの組み込みと再ビルドは今回の対象外。実行中の処理なし。
+
+# Spine物理と表示切替の実装（完了）
+
+- 2026-12-12 22:17 JST。Tests/testdata.json原本を読み込み、回転物理・口の切替・ブレンド・シーク・MP4に対応。素材は未変更。
+- 変更はSpineBridge.cpp/.h、SpineAsset、SpineValidation、SpinePoseProvider、App、VisualTrack/Editor/AssetLoader/AssetManager、SpineTests、SpinePhysicsTests、VideoTimelineTests、README、docs/ARCHITECTUREとSPINE各書、AGENTS、PROGRESS。検証共通化、PNG変換の整理、世代取消を実施。
+- MV_SPINE_PHYSICS_DIR="$PWD/Tests" swift test --disable-sandbox --filter 'Spine|AppLifecycleTests|InspectorFilterTests|VideoTimelineTests|VisualAssetLoader' は37件成功、別の外部モデル1件スキップ（/tmp/spine-verified.log）。原本22アニメ、37キー、物理4領域、3段MP4、保存復元・シークを検証。測定はdocs/SPINE_PHYSICS_ATTACHMENTS.md参照。
+- ./scripts/build-app.sh 成功（/tmp/spine-app-build.log）。dist/MV Studio.appの署名検証とgit diff --check成功。実行中処理なし。
+- 全件は画像演出など8件失敗後ImageAnimationTestsのVisualEditor初期化中に停止（/tmp/spine-all.log）。変更前f9ae891の一時コピーで同じ8件・停止を再現（/tmp/spine-baseline.log）。既存の障害は未修正。実機GUIでの手動再生とSpine側の参照映像比較は未実施。
+- 次は最新アプリでtestdata.jsonとtestdata-fixed-creases.atlasを選び、hair_physics_demoとexpressions_showcaseを確認できる。
+
+# Spine物理・表示切替の設計（完了）
+
+- 2026-12-12 22:06 JST。testdata.jsonの原本対応を設計。docs/SPINE_PHYSICS_ATTACHMENTS.mdを作成し、docs/ARCHITECTURE.mdからリンク。AGENTS.mdにランタイムの制約を記録。PROGRESS.md更新。
+- 原本の22アニメ、25ボーン、4物理制約、7アニメ37キーと表情の全切替時刻を照合。相対リンク・空白・git diff --check確認済み。文書のみでビルド不要。実行中処理なし。
+- 未実装。次は表示切替とブレンドのfixture、物理の固定ステップ・逆シーク、原本での受入試験。長尺性能と時刻上限は要評価。
+
+# Tests/testdata.json 読込検証（完了）
+
+- 2026-12-12 22:03 JST。現行VisualAssetLoader.inspectにtestdata-fixed-creases.atlasを指定。原本は物理制約4件で拒否。制約のみ除いた一時コピーも7アニメのslots.attachmentで拒否。両方除いたコピーはサムネイル生成・22件の開始/中間のレイヤー取得成功。
+- 一時コピーでswift test --disable-sandbox --filter ReadTests。ログ /private/tmp/mv-read.kcyiQ7/{original,read}.log。変更はAGENTS.md、PROGRESS.mdのみ。原本・コード変更なし。実行中処理なし。原本の再現には物理制約・表示切替への対応が必要。今回の検証は終了。
+
 # 項目選択時のスクロール（完了）
 
 - 最終更新: 2026-11-23 JST。要件: 「項目を選んで編集…」で基本パラメータを選んだときも編集欄へスクロールする。

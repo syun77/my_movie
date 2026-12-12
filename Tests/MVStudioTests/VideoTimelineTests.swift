@@ -341,6 +341,7 @@ final class VideoTimelineTests: XCTestCase {
             if let button = view as? NSButton, button.title == "MP4を書き出す" { return button }
             return view.subviews.lazy.compactMap { findExport($0) }.first
         }
+        delegate.placementEditor.restoreTab(.project)
         let export = try XCTUnwrap(findExport(delegate.window.contentView!))
         XCTAssertTrue(export.isEnabled)
         delegate.placementEditor.visuals.commit(track.removingClip(id: track.clips[0].id))

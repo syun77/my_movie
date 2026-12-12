@@ -176,11 +176,15 @@ swift test --disable-sandbox --cache-path /tmp/my_movie-spm-cache
 
 ## Spine素材を配置する
 
-「クリップ」→「素材と配置」見出し横の三メニュー →「＋素材を配置…」でSpine 4.3のJSONを選択します。同名atlasがなければatlasを選択してください。提供サンプルでは `testdata-blink-v2-neck-merged.json` の後に `spine.atlas` を選びます。PNGはatlasから読み込みます。JSONのタイムラインへのドロップも利用できます。
+「クリップ」→「素材と配置」見出し横の三メニュー →「＋素材を配置…」でSpine 4.3のJSONを選択します。同名atlasがなければatlasを選択してください。`testdata.json` の場合は `testdata-fixed-creases.atlas` を選びます。PNGはatlasから読み込みます。JSONのタイムラインへのドロップも利用できます。
 
 アニメーション選択、ループ／終端保持、素材開始、移動・回転、凸形／凹形マスク、ウェイト付きメッシュを使用できます。可変レイヤーの画像・動画と混在し、主音声に同期してプレビュー・MP4出力します。配置と参照は自動保存・Undo/Redo・コピー／貼り付けに対応します。外部更新後は素材管理の「再読込」を使います。
 
-初期対応はdefault skin・速度1倍・物理OFF・normal blendです。特殊blend、tint black、deformキー、制約を使うモデル、複数skin、.skelは対象外です。対応外の機能は黙って省略せずエラーを表示します。Spine Runtimesのライセンスと固定ソース情報はアプリのResources/Licensesへ同梱します。
+default skin・速度1倍・normal blendに対応します。素材の回転物理制約と表示パーツの切り替えは自動で有効になります。素材管理で制約数と切り替えスロット数を確認できます。例として `hair_physics_demo` で髪としっぽの揺れ、`expressions_showcase` で口の切り替えを確認できます。ブレンド中は50%未満でAの表情、50%以上でBの表情を使います。
+
+物理付き素材は素材開始と配置の長さの合計が1時間以内です。逆シーク時は素材の先頭から揺れを再計算するため、長いクリップでは待ち時間が生じます。詳細は[物理と表示切替の仕様](docs/SPINE_PHYSICS_ATTACHMENTS.md)を参照してください。
+
+特殊blend、tint black、deformキー、回転物理以外の制約、複数skin、.skelは対象外です。対応外の機能は黙って省略せずエラーを表示します。Spine Runtimesのライセンスと固定ソース情報はアプリのResources/Licensesへ同梱します。
 
 実装範囲と検証内容は [初期実装仕様](docs/SPINE_PHASE1.md)、後段の構想は [Spine配置・再生設計](docs/SPINE_TIMELINE.md) を参照してください。
 

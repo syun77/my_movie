@@ -27,6 +27,15 @@ enum VisualAssetKind: Codable, Sendable, Equatable {
         }
     }
 
+    func acceptsPlacement(_ clip: VisualClip) -> Bool {
+        guard accepts(clip.content) else { return false }
+        switch self {
+        case let .spine(descriptor): return descriptor.features.allows(end: clip.sourceEnd)
+        case let .video(length): return clip.sourceEnd <= length + 1e-9
+        case .still: return true
+        }
+    }
+
     var videoDuration: Double? { if case let .video(duration) = self { return duration }; return nil }
 }
 
@@ -182,6 +191,7 @@ struct VisualTrack: Codable, Sendable, Equatable {
                 case (nil, .still) where clip.assetID == nil: break
                 case (.still, .still): break
                 case let (.spine(descriptor), .spine):
+                    try descriptor.features.validate(end: clip.sourceEnd)
                     guard descriptor.isValid, VisualAssetKind.spine(descriptor).accepts(clip.content) else { throw StudioError.message("Spineの設定が不正です。") }
                 case let (.video(length), .video(sourceIn, speed)):
                     guard sourceIn.isFinite, sourceIn >= 0, speed.isFinite, VisualClip.playbackSpeedRange.contains(speed), clip.sourceEnd <= length + 1e-9 else {

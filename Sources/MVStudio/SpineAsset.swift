@@ -12,11 +12,33 @@ struct SpineAnimation: Codable, Sendable, Equatable {
     let duration: Double
 }
 
+struct SpineFeatures: Sendable {
+    var physicsCount = 0
+    var slotCount = 0
+    var hz = 60
+    var instanceCost = 0
+
+    func allows(end: Double) -> Bool { physicsCount == 0 || (0...3600).contains(end) }
+
+    func validate(end: Double) throws {
+        if !allows(end: end) {
+            throw StudioError.message("物理制約のあるSpine素材は素材開始と配置の長さの合計を1時間以内にしてください。")
+        }
+    }
+}
+
 struct SpineAssetDescriptor: Codable, Sendable, Equatable {
     var atlasReference: AssetReference
     let exportVersion: String
     let referenceBounds: SpineBounds
     let animations: [SpineAnimation]
+    // Derived from the inspected file, independent of project identity and history.
+    var features = SpineFeatures()
+    private enum CodingKeys: CodingKey { case atlasReference, exportVersion, referenceBounds, animations }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.atlasReference == rhs.atlasReference && lhs.exportVersion == rhs.exportVersion
+            && lhs.referenceBounds == rhs.referenceBounds && lhs.animations == rhs.animations
+    }
     var isValid: Bool {
         !atlasReference.path.isEmpty && exportVersion.hasPrefix("4.3.") && referenceBounds.isValid
             && !animations.isEmpty && Set(animations.map(\.name)).count == animations.count

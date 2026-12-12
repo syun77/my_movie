@@ -244,9 +244,11 @@ UIとProjectStoreはMainActor、解析・書出しは独立したジョブで実
 
 初期範囲は [SPINE_PHASE1.md](SPINE_PHASE1.md)。公式spine-cpp 4.3の固定ソースをThirdPartyへ同梱し、SpineBridgeのC境界を経由する。SpinePoseProviderがJSON/atlas/PNGと公式のポーズ・world vertices・クリッピングを管理し、不変packetをSpineMetalRendererへ渡す。VisualRenderLayerはframe/spineを区別し、MetalSceneRendererで既存の3段合成へ統合する。
 
-atlasのPMA・回転・trim、移動/回転、weighted mesh、凸形/凹形clipping、default skin・速度1倍・物理OFF・normal blendに対応する。ProjectFile version 21がSpine descriptorと再生設定を保存する。出力専用providerで使用素材を事前読込し、出力中はその内容を保持する。物理ON・特殊blendなど後段の設計は [SPINE_TIMELINE.md](SPINE_TIMELINE.md) に残す。
+atlasのPMA・回転・trim、移動/回転、weighted mesh、凸形/凹形clipping、default skin・速度1倍・回転物理・normal blendに対応する。ProjectFile version 21がSpine descriptorと再生設定を保存する。出力専用providerで使用素材を事前読込し、出力中はその内容を保持する。特殊blendなど後段の設計は [SPINE_TIMELINE.md](SPINE_TIMELINE.md) に残す。
 
 Spineの名前切替・A/Bポーズブレンドは [SPINE_AUTOMATION.md](SPINE_AUTOMATION.md) の専用モード/レーンで実装する。全アニメーションはsourceIn＋クリップ相対秒を共有し、切替で再開始しない。数値補間はNumericCurve、名前キーは専用型。ProjectFile version 21、プレビュー/出力/履歴/コピー/トリムで共有する。
+
+Spine 4.3の回転物理制約とスロットの表示切り替えの実装は [SPINE_PHYSICS_ATTACHMENTS.md](SPINE_PHYSICS_ATTACHMENTS.md) を参照。
 
 ## 保存形式の世代管理
 

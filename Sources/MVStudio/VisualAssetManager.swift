@@ -60,7 +60,10 @@ final class VisualAssetManager: NSWindowController, NSTableViewDataSource, NSTab
     private func updateDetail() {
         guard let asset = selected else { detail.stringValue = "素材を選択してください"; return }
         let url = editor?.projectURL.map { asset.reference.resolve(projectURL: $0).path } ?? asset.reference.path
-        detail.stringValue = "\(asset.name)\n参照先: \(url)\n使用箇所:\n\(editor?.usageDescription(asset.id) ?? "")"
+        let summary = asset.kind.spineDescriptor.map {
+            "　物理制約 \($0.features.physicsCount)件　表示切替 \($0.features.slotCount)スロット"
+        } ?? ""
+        detail.stringValue = "\(asset.name)\(summary)\n参照先: \(url)\n使用箇所:\n\(editor?.usageDescription(asset.id) ?? "")"
     }
     func setProcessing(_ value: Bool) { buttons.forEach { $0.isEnabled = !value }; table.isEnabled = !value }
     func showError(_ error: Error) { message.stringValue = error.localizedDescription }
